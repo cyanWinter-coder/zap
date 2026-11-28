@@ -30,13 +30,27 @@ import (
 	"time"
 
 	"go.uber.org/zap/internal"
+	"go.uber.org/zap/internal/logstate"
 	"go.uber.org/zap/zapcore"
 )
 
+// Failure describes an operation that was rejected or rolled back because it
+// conflicted with a concurrent reset or close. It is an alias of
+// logstate.Failure.
+type Failure = logstate.Failure
+
 // ObservedLogs is a concurrency-safe, ordered collection of observed logs.
+//
+// Writes, observations, and resets are coordinated by a single versioned
+// state shared with the Core that captures them: a write is staged and then
+// committed atomically, and only committed entries are ever visible through
+// the read methods. A write that races with a reset (TakeAll or Reset) or
+// with Close is rolled back — the collection keeps its last valid contents
+// and the conflict is recorded as a Failure.
 type ObservedLogs struct {
-	mu   sync.RWMutex
-	logs []LoggedEntry
+	mu    sync.RWMutex
+	logs  []LoggedEntry
+	state logstate.State
 }
 
 // Len returns the number of items in the collection.
@@ -58,12 +72,57 @@ func (o *ObservedLogs) All() []LoggedEntry {
 
 // TakeAll returns a copy of all the observed logs, and truncates the observed
 // slice.
+//
+// TakeAll is a reset: it advances the state version, so a concurrent write
+// staged before it is rolled back rather than committed into the freshly
+// truncated collection. After Close, TakeAll is rejected and returns nil.
 func (o *ObservedLogs) TakeAll() []LoggedEntry {
-	o.mu.Lock()
-	ret := o.logs
-	o.logs = nil
-	o.mu.Unlock()
+	var ret []LoggedEntry
+	_ = o.state.Reset("TakeAll", func() {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		ret = o.logs
+		o.logs = nil
+	})
 	return ret
+}
+
+// Reset discards all observed logs without returning them and advances the
+// state version, invalidating any writes staged concurrently. It reports an
+// error if the collection has been closed.
+func (o *ObservedLogs) Reset() error {
+	return o.state.Reset("Reset", func() {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		o.logs = nil
+	})
+}
+
+// Close shuts the collection down: it blocks new writes and resets, then
+// waits for in-flight writes to settle. Reads (All, Len, and the filters)
+// remain available afterwards and keep returning the last committed contents;
+// writes attempted after Close are rejected and cannot resurrect the
+// collection.
+//
+// Close is idempotent: repeated and concurrent calls all observe the single
+// result of the first.
+func (o *ObservedLogs) Close() error {
+	return o.state.Close()
+}
+
+// Version returns the current state version of the collection. The version
+// advances by one for every committed write and every reset, and is shared by
+// the Core and all ObservedLogs derived from the same call to New.
+func (o *ObservedLogs) Version() uint64 {
+	return o.state.Version()
+}
+
+// Failure returns the failure context of the most recent operation that was
+// rejected or rolled back — for example a write that lost the race against a
+// concurrent reset. The second return value reports whether any failure has
+// been recorded.
+func (o *ObservedLogs) Failure() (Failure, bool) {
+	return o.state.Failure()
 }
 
 // AllUntimed returns a copy of all the observed logs, but overwrites the
@@ -144,10 +203,16 @@ func (o *ObservedLogs) Filter(keep func(LoggedEntry) bool) *ObservedLogs {
 	return &ObservedLogs{logs: filtered}
 }
 
-func (o *ObservedLogs) add(log LoggedEntry) {
-	o.mu.Lock()
-	o.logs = append(o.logs, log)
-	o.mu.Unlock()
+func (o *ObservedLogs) add(log LoggedEntry) error {
+	tok, ok := o.state.Begin("Write")
+	if !ok {
+		return logstate.ErrClosed
+	}
+	return o.state.Commit(tok, func() {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		o.logs = append(o.logs, log)
+	})
 }
 
 // New creates a new Core that buffers logs in memory (without any encoding).
@@ -194,8 +259,7 @@ func (co *contextObserver) Write(ent zapcore.Entry, fields []zapcore.Field) erro
 	all := make([]zapcore.Field, 0, len(fields)+len(co.context))
 	all = append(all, co.context...)
 	all = append(all, fields...)
-	co.logs.add(LoggedEntry{ent, all})
-	return nil
+	return co.logs.add(LoggedEntry{ent, all})
 }
 
 func (co *contextObserver) Sync() error {

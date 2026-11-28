@@ -3,6 +3,20 @@ All notable changes to this project will be documented in this file.
 
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+Enhancements:
+* `zaptest/observer`: `ObservedLogs` now coordinates capture, observation,
+  and reset through a single versioned state shared with its Core. Writes are
+  staged and committed atomically; a write that races with `TakeAll`/`Reset`
+  or `Close` is rolled back, preserving the last valid contents and recording
+  a `Failure` with the conflict context. New methods: `Reset`, `Close`,
+  `Version`, and `Failure`. `Close` blocks new operations, waits for
+  in-flight writes, and is idempotent.
+* `zaptest`: `TestingWriter` copies now share one versioned state, so a test
+  logger and its error output advance a single common version. New methods:
+  `Close`, `Version`, and `Failure`. Writes attempted after `Close` are
+  rejected instead of being delivered.
+
 ## 1.28.0 (27 Apr 2026)
 Enhancements:
 * [#1534][]: Add `zapcore.CheckPreWriteHook` and `CheckedEntry.Before` method for transforming entries before they are written to any Cores.
