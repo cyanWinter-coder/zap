@@ -3,6 +3,10 @@ All notable changes to this project will be documented in this file.
 
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+Enhancements:
+* Add `zapcore.DynamicCore`, a `Core` wrapper whose level can be changed transactionally at runtime. Level changes run as an atomic enabled -> log -> checkpoint progression with monotonically increasing commit sequences; writes that lose the race are discarded with diagnostics, operations can be replayed by ID with at-most-one visible effect, and shutdown is idempotent and goroutine-safe.
+
 ## 1.28.0 (27 Apr 2026)
 Enhancements:
 * [#1534][]: Add `zapcore.CheckPreWriteHook` and `CheckedEntry.Before` method for transforming entries before they are written to any Cores.
